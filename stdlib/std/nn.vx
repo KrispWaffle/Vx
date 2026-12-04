@@ -1642,6 +1642,159 @@ pub fn nn_swiglu_fp8<M : Memory>(out : &mut Tensor<f32, [?], Memory::M>, w : &Te
   return;
 }
 
+/// The SwiGLU input of the k experts that a token uses, with block fp8 weights, as
+/// `nn_moe_swiglu`: out[e][r] = silu(g) * u for expert ids[e]. `w` holds the `experts` experts
+/// one after another, each with `rows` gate rows and then `rows` up rows of `cols` codes.
+/// `scales` holds each expert's gate scales [ceil(rows / 128), cols / 128] and then its up scales
+/// [ceil(rows / 128), cols / 128], one expert after another.
+pub fn nn_moe_swiglu_fp8<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, w : &Tensor<u32, [?], Memory::M>, scales : &Tensor<f32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, x : &Tensor<f32, [?], Memory::M>, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+  assert(k > 0 && experts > 0 && ids.len() >= k && out.extent(0) >= k && out.extent(1) >= rows, "nn_moe_swiglu_fp8: `ids` needs k values, and `out` a row of rows values for each");
+  assert(rows > 0 && rows % 4 == 0 && cols > 0 && cols % 128 == 0 && x.len() >= cols, "nn_moe_swiglu_fp8: rows must be a multiple of 4, cols a multiple of 128, and `x` needs cols values");
+  let srows = (rows + 127) / 128;
+  let tiles = cols / 128;
+  let words = cols / 4;
+  assert(experts * 2 * rows <= w.len() / words && scales.len() >= experts * 2 * srows * tiles, "nn_moe_swiglu_fp8: the codes or the scales are too few for the experts");
+  spawn on(Topology::Device) {
+    for e in 0..k across blocks {
+      for rb in 0..rows / 4 across blocks {
+        let mut part = unsafe {
+          Tensor<f32, [8, 128], Memory::SMEM>::uninit()
+        };
+        let mut lut = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+        for l in 0..128 across lanes {
+          let mag = l as u32;
+          let mut value = f32::from_bits((mag << 20u32) + 1006632960u32);
+          if mag < 8u32 {
+            value = (mag as f32) * 0.001953125;
+          }
+          lut[l] = value;
+          lut[l + 128] = 0.0 - value;
+        }
+        for l in 0..128 across lanes {
+          // acc[0..4] are the gate rows, and acc[4..8] the up rows that pair with them.
+          let mut acc = unsafe { Tensor<f32, [8]>::uninit() };
+          for j in 0..8 {
+            acc[j] = 0.0;
+          }
+          let id = ids[e];
+          assert(id >= 0 && id < experts, "nn_moe_swiglu_fp8: an id is not the number of an expert");
+          let base_row = id * 2 * rows;
+          let gate_srow = (id * 2 * srows + rb * 4 / 128) * tiles;
+          let up_srow = ((id * 2 + 1) * srows + rb * 4 / 128) * tiles;
+          let mut c = l * 8;
+          while c < cols {
+            let mut xs = unsafe { Tensor<f32, [8]>::uninit() };
+            for t in 0..8 {
+              xs[t] = x[c + t];
+            }
+            let gate_scale = scales[gate_srow + c / 128];
+            let up_scale = scales[up_srow + c / 128];
+            for j in 0..8 {
+              let mut row = base_row + rb * 4 + j;
+              let mut scale = gate_scale;
+              if j >= 4 {
+                row = base_row + rows + rb * 4 + j - 4;
+                scale = up_scale;
+              }
+              let at = row * words + c / 4;
+              let w0 = w[at];
+              let w1 = w[at + 1];
+              let s = lut[(w0 & 255u32) as i32] * xs[0] + lut[((w0 >> 8u32) & 255u32) as i32] * xs[1] + lut[((w0 >> 16u32) & 255u32) as i32] * xs[2] + lut[(w0 >> 24u32) as i32] * xs[3] + lut[(w1 & 255u32) as i32] * xs[4] + lut[((w1 >> 8u32) & 255u32) as i32] * xs[5] + lut[((w1 >> 16u32) & 255u32) as i32] * xs[6] + lut[(w1 >> 24u32) as i32] * xs[7];
+              acc[j] = acc[j] + s * scale;
+            }
+            c = c + 1024;
+          }
+          for j in 0..8 {
+            part[j][l] = acc[j];
+          }
+        }
+        let g0 = lanes::sum(&part[0], 128);
+        let g1 = lanes::sum(&part[1], 128);
+        let g2 = lanes::sum(&part[2], 128);
+        let g3 = lanes::sum(&part[3], 128);
+        let u0 = lanes::sum(&part[4], 128);
+        let u1 = lanes::sum(&part[5], 128);
+        let u2 = lanes::sum(&part[6], 128);
+        let u3 = lanes::sum(&part[7], 128);
+        out[e][rb * 4] = g0 / (1.0 + (0.0 - g0).fast_exp()) * u0;
+        out[e][rb * 4 + 1] = g1 / (1.0 + (0.0 - g1).fast_exp()) * u1;
+        out[e][rb * 4 + 2] = g2 / (1.0 + (0.0 - g2).fast_exp()) * u2;
+        out[e][rb * 4 + 3] = g3 / (1.0 + (0.0 - g3).fast_exp()) * u3;
+      }
+    }
+  }
+  return;
+}
+
+/// The down projection of the k experts that a token uses, with block fp8 weights, weighted by
+/// the router and with the residual add, as `nn_moe_down_add`. `scales` holds each expert's
+/// scales [ceil(rows / 128), cols / 128], one expert after another.
+pub fn nn_moe_down_fp8_add<M : Memory>(y : &mut Tensor<f32, [?], Memory::M>, w : &Tensor<u32, [?], Memory::M>, scales : &Tensor<f32, [?], Memory::M>, ids : &Tensor<i32, [?], Memory::M>, weights : &Tensor<f32, [?], Memory::M>, h : &Tensor<f32, [?, ?], Memory::M>, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+  assert(k > 0 && experts > 0 && ids.len() >= k && weights.len() >= k && h.extent(0) >= k && h.extent(1) >= cols, "nn_moe_down_fp8_add: `ids` and `weights` need k values, and `h` a row of cols values for each");
+  assert(rows > 0 && rows % 4 == 0 && cols > 0 && cols % 128 == 0 && y.len() >= rows, "nn_moe_down_fp8_add: rows must be a multiple of 4, cols a multiple of 128, and `y` needs rows values");
+  let srows = (rows + 127) / 128;
+  let tiles = cols / 128;
+  let words = cols / 4;
+  let chunks = cols / 8;
+  assert(experts * rows <= w.len() / words && scales.len() >= experts * srows * tiles, "nn_moe_down_fp8_add: the codes or the scales are too few for the experts");
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 4 across blocks {
+      let mut part = unsafe { Tensor<f32, [4, 128], Memory::SMEM>::uninit() };
+      let mut lut = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+      for l in 0..128 across lanes {
+        let mag = l as u32;
+        let mut value = f32::from_bits((mag << 20u32) + 1006632960u32);
+        if mag < 8u32 {
+          value = (mag as f32) * 0.001953125;
+        }
+        lut[l] = value;
+        lut[l + 128] = 0.0 - value;
+      }
+      for l in 0..128 across lanes {
+        let mut acc = unsafe { Tensor<f32, [4]>::uninit() };
+        for j in 0..4 {
+          acc[j] = 0.0;
+        }
+        // Share all k * (cols / 8) 8-value chunks across the 128 lanes so small cols keeps lanes busy.
+        let mut step = l;
+        while step < k * chunks {
+          let e = step / chunks;
+          let c = (step - e * chunks) * 8;
+          let id = ids[e];
+          assert(id >= 0 && id < experts, "nn_moe_down_fp8_add: an id is not the number of an expert");
+          let first = id * rows + rb * 4;
+          let scale = weights[e] * scales[(id * srows + rb * 4 / 128) * tiles + c / 128];
+          let mut xs = unsafe { Tensor<f32, [8]>::uninit() };
+          for t in 0..8 {
+            xs[t] = h[e][c + t];
+          }
+          for j in 0..4 {
+            let at = (first + j) * words + c / 4;
+            let w0 = w[at];
+            let w1 = w[at + 1];
+            let s = lut[(w0 & 255u32) as i32] * xs[0] + lut[((w0 >> 8u32) & 255u32) as i32] * xs[1] + lut[((w0 >> 16u32) & 255u32) as i32] * xs[2] + lut[(w0 >> 24u32) as i32] * xs[3] + lut[(w1 & 255u32) as i32] * xs[4] + lut[((w1 >> 8u32) & 255u32) as i32] * xs[5] + lut[((w1 >> 16u32) & 255u32) as i32] * xs[6] + lut[(w1 >> 24u32) as i32] * xs[7];
+            acc[j] = acc[j] + s * scale;
+          }
+          step = step + 128;
+        }
+        part[0][l] = acc[0];
+        part[1][l] = acc[1];
+        part[2][l] = acc[2];
+        part[3][l] = acc[3];
+      }
+      let s0 = lanes::sum(&part[0], 128);
+      let s1 = lanes::sum(&part[1], 128);
+      let s2 = lanes::sum(&part[2], 128);
+      let s3 = lanes::sum(&part[3], 128);
+      y[rb * 4] = y[rb * 4] + s0;
+      y[rb * 4 + 1] = y[rb * 4 + 1] + s1;
+      y[rb * 4 + 2] = y[rb * 4 + 2] + s2;
+      y[rb * 4 + 3] = y[rb * 4 + 3] + s3;
+    }
+  }
+  return;
+}
+
 // Q4_0 weights, as in llama.cpp. A weight is (code - 8) * scale, where the code is 0 to 15. A
 // matrix of rows x cols has cols / 8 u32 words for each row: bits 4t to 4t + 3 of word i of a row
 // hold the code of weight 8i + t. `scales` has an f16 for each 32 weights of a row, cols / 32 for
@@ -3336,6 +3489,159 @@ pub fn nn_moe_down_q4_add_rows<M : Memory>(y : &mut Tensor<f32, [?, ?], Memory::
           y[pos][rb * 8 + 6] = y[pos][rb * 8 + 6] + s6;
           y[pos][rb * 8 + 7] = y[pos][rb * 8 + 7] + s7;
         }
+      }
+    }
+  }
+  return;
+}
+
+/// The SwiGLU input of the experts of n positions with block fp8 weights, as `nn_moe_swiglu_fp8`
+/// for each: out[t * k + e] gets the output of expert ids[t][e] for position t.
+pub fn nn_moe_swiglu_fp8_rows<M : Memory>(out : &mut Tensor<f32, [?, ?], Memory::M>, w : &Tensor<u32, [?], Memory::M>, scales : &Tensor<f32, [?], Memory::M>, ids : &Tensor<i32, [?, ?], Memory::M>, x : &Tensor<f32, [?, ?], Memory::M>, n : i32, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+  assert(k > 0 && n > 0 && experts > 0 && ids.extent(0) >= n && ids.extent(1) >= k && x.extent(0) >= n && out.extent(0) >= n * k && out.extent(1) >= rows, "nn_moe_swiglu_fp8_rows: `ids` needs n rows of k values, `x` n rows, and `out` a row of rows values for each of the n * k");
+  assert(rows > 0 && rows % 4 == 0 && cols > 0 && cols % 128 == 0 && x.extent(1) >= cols, "nn_moe_swiglu_fp8_rows: rows must be a multiple of 4, cols a multiple of 128, and each row of `x` needs cols values");
+  let srows = (rows + 127) / 128;
+  let tiles = cols / 128;
+  let words = cols / 4;
+  assert(experts * 2 * rows <= w.len() / words && scales.len() >= experts * 2 * srows * tiles, "nn_moe_swiglu_fp8_rows: the codes or the scales are too few for the experts");
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 4 across blocks {
+      for u in 0..n * k across blocks {
+        let mut part = unsafe {
+          Tensor<f32, [8, 128], Memory::SMEM>::uninit()
+        };
+        let mut lut = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+        let pos = u / k;
+        let e = u - pos * k;
+        for l in 0..128 across lanes {
+          let mag = l as u32;
+          let mut value = f32::from_bits((mag << 20u32) + 1006632960u32);
+          if mag < 8u32 {
+            value = (mag as f32) * 0.001953125;
+          }
+          lut[l] = value;
+          lut[l + 128] = 0.0 - value;
+        }
+        for l in 0..128 across lanes {
+          let mut acc = unsafe { Tensor<f32, [8]>::uninit() };
+          for j in 0..8 {
+            acc[j] = 0.0;
+          }
+          let id = ids[pos][e];
+          assert(id >= 0 && id < experts, "nn_moe_swiglu_fp8_rows: an id is not the number of an expert");
+          let base_row = id * 2 * rows;
+          let gate_srow = (id * 2 * srows + rb * 4 / 128) * tiles;
+          let up_srow = ((id * 2 + 1) * srows + rb * 4 / 128) * tiles;
+          let mut c = l * 8;
+          while c < cols {
+            let mut xs = unsafe { Tensor<f32, [8]>::uninit() };
+            for t in 0..8 {
+              xs[t] = x[pos][c + t];
+            }
+            let gate_scale = scales[gate_srow + c / 128];
+            let up_scale = scales[up_srow + c / 128];
+            for j in 0..8 {
+              let mut row = base_row + rb * 4 + j;
+              let mut scale = gate_scale;
+              if j >= 4 {
+                row = base_row + rows + rb * 4 + j - 4;
+                scale = up_scale;
+              }
+              let at = row * words + c / 4;
+              let w0 = w[at];
+              let w1 = w[at + 1];
+              let s = lut[(w0 & 255u32) as i32] * xs[0] + lut[((w0 >> 8u32) & 255u32) as i32] * xs[1] + lut[((w0 >> 16u32) & 255u32) as i32] * xs[2] + lut[(w0 >> 24u32) as i32] * xs[3] + lut[(w1 & 255u32) as i32] * xs[4] + lut[((w1 >> 8u32) & 255u32) as i32] * xs[5] + lut[((w1 >> 16u32) & 255u32) as i32] * xs[6] + lut[(w1 >> 24u32) as i32] * xs[7];
+              acc[j] = acc[j] + s * scale;
+            }
+            c = c + 1024;
+          }
+          for j in 0..8 {
+            part[j][l] = acc[j];
+          }
+        }
+        let g0 = lanes::sum(&part[0], 128);
+        let g1 = lanes::sum(&part[1], 128);
+        let g2 = lanes::sum(&part[2], 128);
+        let g3 = lanes::sum(&part[3], 128);
+        let u0 = lanes::sum(&part[4], 128);
+        let u1 = lanes::sum(&part[5], 128);
+        let u2 = lanes::sum(&part[6], 128);
+        let u3 = lanes::sum(&part[7], 128);
+        out[u][rb * 4] = g0 / (1.0 + (0.0 - g0).fast_exp()) * u0;
+        out[u][rb * 4 + 1] = g1 / (1.0 + (0.0 - g1).fast_exp()) * u1;
+        out[u][rb * 4 + 2] = g2 / (1.0 + (0.0 - g2).fast_exp()) * u2;
+        out[u][rb * 4 + 3] = g3 / (1.0 + (0.0 - g3).fast_exp()) * u3;
+      }
+    }
+  }
+  return;
+}
+
+/// The down projection of the experts of n positions with block fp8 weights, as
+/// `nn_moe_down_fp8_add` for each: the input of expert ids[t][e] for position t is h[t * k + e].
+pub fn nn_moe_down_fp8_add_rows<M : Memory>(y : &mut Tensor<f32, [?, ?], Memory::M>, w : &Tensor<u32, [?], Memory::M>, scales : &Tensor<f32, [?], Memory::M>, ids : &Tensor<i32, [?, ?], Memory::M>, weights : &Tensor<f32, [?, ?], Memory::M>, h : &Tensor<f32, [?, ?], Memory::M>, n : i32, k : i32, rows : i32, cols : i32, experts : i32) -> void {
+  assert(k > 0 && n > 0 && experts > 0 && ids.extent(0) >= n && ids.extent(1) >= k && weights.extent(0) >= n && weights.extent(1) >= k && h.extent(0) >= n * k && h.extent(1) >= cols && y.extent(0) >= n, "nn_moe_down_fp8_add_rows: `ids` and `weights` need n rows of k values, `h` a row of cols values for each of the n * k, and `y` n rows");
+  assert(rows > 0 && rows % 4 == 0 && cols > 0 && cols % 128 == 0 && y.extent(1) >= rows, "nn_moe_down_fp8_add_rows: rows must be a multiple of 4, cols a multiple of 128, and each row of `y` needs rows values");
+  let srows = (rows + 127) / 128;
+  let tiles = cols / 128;
+  let words = cols / 4;
+  let chunks = cols / 8;
+  assert(experts * rows <= w.len() / words && scales.len() >= experts * srows * tiles, "nn_moe_down_fp8_add_rows: the codes or the scales are too few for the experts");
+  spawn on(Topology::Device) {
+    for rb in 0..rows / 4 across blocks {
+      for pos in 0..n across blocks {
+        let mut part = unsafe {
+          Tensor<f32, [4, 128], Memory::SMEM>::uninit()
+        };
+        let mut lut = unsafe { Tensor<f32, [256], Memory::SMEM>::uninit() };
+        for l in 0..128 across lanes {
+          let mag = l as u32;
+          let mut value = f32::from_bits((mag << 20u32) + 1006632960u32);
+          if mag < 8u32 {
+            value = (mag as f32) * 0.001953125;
+          }
+          lut[l] = value;
+          lut[l + 128] = 0.0 - value;
+        }
+        for l in 0..128 across lanes {
+          let mut acc = unsafe { Tensor<f32, [4]>::uninit() };
+          for j in 0..4 {
+            acc[j] = 0.0;
+          }
+          let mut step = l;
+          while step < k * chunks {
+            let e = step / chunks;
+            let c = (step - e * chunks) * 8;
+            let id = ids[pos][e];
+            assert(id >= 0 && id < experts, "nn_moe_down_fp8_add_rows: an id is not the number of an expert");
+            let first = id * rows + rb * 4;
+            let scale = weights[pos][e] * scales[(id * srows + rb * 4 / 128) * tiles + c / 128];
+            let mut xs = unsafe { Tensor<f32, [8]>::uninit() };
+            for t in 0..8 {
+              xs[t] = h[pos * k + e][c + t];
+            }
+            for j in 0..4 {
+              let at = (first + j) * words + c / 4;
+              let w0 = w[at];
+              let w1 = w[at + 1];
+              let s = lut[(w0 & 255u32) as i32] * xs[0] + lut[((w0 >> 8u32) & 255u32) as i32] * xs[1] + lut[((w0 >> 16u32) & 255u32) as i32] * xs[2] + lut[(w0 >> 24u32) as i32] * xs[3] + lut[(w1 & 255u32) as i32] * xs[4] + lut[((w1 >> 8u32) & 255u32) as i32] * xs[5] + lut[((w1 >> 16u32) & 255u32) as i32] * xs[6] + lut[(w1 >> 24u32) as i32] * xs[7];
+              acc[j] = acc[j] + s * scale;
+            }
+            step = step + 128;
+          }
+          part[0][l] = acc[0];
+          part[1][l] = acc[1];
+          part[2][l] = acc[2];
+          part[3][l] = acc[3];
+        }
+        let s0 = lanes::sum(&part[0], 128);
+        let s1 = lanes::sum(&part[1], 128);
+        let s2 = lanes::sum(&part[2], 128);
+        let s3 = lanes::sum(&part[3], 128);
+        y[pos][rb * 4] = y[pos][rb * 4] + s0;
+        y[pos][rb * 4 + 1] = y[pos][rb * 4 + 1] + s1;
+        y[pos][rb * 4 + 2] = y[pos][rb * 4 + 2] + s2;
+        y[pos][rb * 4 + 3] = y[pos][rb * 4 + 3] + s3;
       }
     }
   }

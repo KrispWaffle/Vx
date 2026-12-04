@@ -1,0 +1,61 @@
+//===- rtx-5070.vx - NVIDIA GeForce RTX 5070 (12 GB) machine model -*- Vx -*-===//
+//
+// Part of the Vx Project, under the Apache License v2.0 with LLVM Exceptions.
+// See LICENSE for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+// One SKU's memory hierarchy, for `vxc --machine fleet/rtx-5070.vx prog.vx`.
+// See fleet/README.md for the shared space vocabulary and provenance policy.
+//
+// Memory, L2, SMEM, SM count and clocks measured 2026-12-04 on a local
+// NVIDIA GeForce RTX 5070 (driver 595.99.02, CUDA 13.2) via libcuda.so.1
+// and nvidia-smi.
+
+// measured: nvidia-smi memory.total = 12,227 MiB (cuDeviceTotalMem_v2 = 12,343,050,240 B).
+// spec: NVIDIA GeForce RTX 5070 specifications -- 12 GB GDDR7 on a 192-bit bus at 28 Gbps
+// (measured clocks.max.memory = 14,001 MHz -> 672 GB/s).
+Memory HBM {
+  // alignment: cudaMalloc gives 256 B. A view at an offset keeps 16, which ld.global.v4 needs.
+  capacity: 12227 MiB, bandwidth: 672 GB/s, managed: explicit, alignment: 16 B, scope: device
+}
+
+// measured: CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE = 50,331,648 B (48 MiB).
+// bandwidth: UNVERIFIED -- not published for this part, estimated from SM count and clock.
+Memory L2 {
+  within: Memory::HBM, capacity: 48 MiB, bandwidth: 4 TB/s, managed: cached, scope: device
+}
+
+// measured: CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = 102,400 B (100 KiB),
+// SM count (CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) = 48,
+// clock (CU_DEVICE_ATTRIBUTE_CLOCK_RATE) = 2,557 MHz (nvidia-smi clocks.max.sm = 3,090 MHz).
+Memory SMEM {
+  // alignment: the 16-byte vector accesses (ld.shared.v4) that LLVM makes need it.
+  within: Memory::L2, capacity: 100 KiB, bandwidth: 128 B/cyc, clock: 2.557 GHz, granule: 1 KiB, managed: explicit, alignment: 16 B, scope: sm, replicas: 48
+}
+
+// spec: CUDA C Programming Guide, technical specifications per compute capability -- at most
+// 255 32-bit registers per thread. A tensor here stays in registers, so each index must be
+// known when compiling (E6033).
+Memory REG {
+  within: Memory::SMEM, capacity: 1020 B, managed: explicit, scope: thread
+}
+
+// spec: NVIDIA GeForce RTX 5070 supports PCIe Gen5 x16 (63 GB/s per direction); this host slot
+// reports pcie.link.gen.max = 4, pcie.link.width.max = 16 (31.5 GB/s per direction).
+Topology Device {
+  // spec: NVIDIA RTX Blackwell GB205 (compute capability 12.0); LLVM's NVPTX target.
+  arch: nvptx64,
+  // measured: MAX_THREADS_PER_BLOCK = 1024, WARP_SIZE = 32.
+  levels: [blocks(max_lanes: 1024, memory: cta), subgroups(lanes: 32), lanes(memory: thread)],
+  chip: sm_120,
+  memory: Memory::HBM,
+  visible: [Memory::HBM, Memory::L2, Memory::SMEM, Memory::REG],
+  // spec: NVIDIA RTX Blackwell GPU Architecture whitepaper v1.0 -- 5th Generation Tensor Cores
+  // support FP16, BF16, TF32, INT8, FP8, and FP4.
+  dtypes: [f64, f32, bf16, f16, f8e4m3, f8e5m2, f4e2m1, f8e8m0, i8, u8, i16, u16, i32, u32, i64, u64, bool],
+  transfer Memory::CPU_DRAM -> Memory::HBM : 31.5 GB/s,
+  transfer Memory::HBM -> Memory::CPU_DRAM : 31.5 GB/s,
+  transfer Memory::HBM -> Memory::L2,
+  transfer Memory::L2 -> Memory::SMEM
+}

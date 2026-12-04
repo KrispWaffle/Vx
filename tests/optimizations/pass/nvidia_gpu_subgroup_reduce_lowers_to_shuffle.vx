@@ -1,0 +1,51 @@
+// A `gpu.subgroup_reduce` in an `mlir!` block on an NVIDIA GPU lowers to warp butterfly
+// shuffles (`shfl.sync.bfly.b32`). Each thread t of a 32-lane warp reduces f32 values
+// `t` (sum 496, max 31) and `-t` (sum -496, max 0).
+//
+// RUN: vxc %s --host default --machine fleet/h100-sxm.vx --emit-ptx -o %t.ptx && FileCheck %s --check-prefix=PTX --input-file=%t.ptx
+//
+// PTX: .target sm_90a
+// PTX: shfl.sync.bfly.b32
+// CHECK: {{^}}sum: 496 -496{{$}}
+// CHECK-NEXT: {{^}}max: 31 0{{$}}
+
+pub fn reduce(out : &mut Tensor<f32, [?], Memory::HBM>) -> void {
+  spawn on(Topology::Device) {
+    for b in 0..1 across blocks {
+      let _d = unsafe { mlir!( threads : 32, inputs : (%o = out : memref<?xf32>), returns : i32, dialects : ["arith", "memref", "gpu", "scf"], ensures : [writes_only(out[0..4])]) {
+          %tid = gpu.thread_id x
+          %ti = arith.index_cast %tid : index to i32
+          %c0i = arith.constant 0 : i32
+          %neg = arith.subi %c0i, %ti : i32
+          %x = arith.sitofp %ti : i32 to f32
+          %xn = arith.sitofp %neg : i32 to f32
+          %s1 = gpu.subgroup_reduce add %x : (f32) -> f32
+          %s2 = gpu.subgroup_reduce add %xn : (f32) -> f32
+          %m1 = gpu.subgroup_reduce maxnumf %x : (f32) -> f32
+          %m2 = gpu.subgroup_reduce maxnumf %xn : (f32) -> f32
+          %c0 = arith.constant 0 : index
+          %c1 = arith.constant 1 : index
+          %c2 = arith.constant 2 : index
+          %c3 = arith.constant 3 : index
+          %first = arith.cmpi eq, %tid, %c0 : index
+          scf.if %first {
+            memref.store %s1, %o[%c0] : memref<?xf32>
+            memref.store %s2, %o[%c1] : memref<?xf32>
+            memref.store %m1, %o[%c2] : memref<?xf32>
+            memref.store %m2, %o[%c3] : memref<?xf32>
+          }
+          macro.yield %ti : i32
+        } };
+    }
+  }
+  return;
+}
+
+fn main() -> i32 {
+  let mut out = transfer(Tensor<f32>([4]), Memory::HBM);
+  reduce(&mut out);
+  let h = transfer(&out, Memory::CPU_DRAM);
+  println!("sum: {} {}", h[0] as i32, h[1] as i32);
+  println!("max: {} {}", h[2] as i32, h[3] as i32);
+  return 0;
+}

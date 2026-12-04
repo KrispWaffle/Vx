@@ -11446,6 +11446,20 @@ static DeviceImage deviceImageOf(gpu::GPUModuleOp gpuModule,
     }
   }
 
+  // Lower gpu.subgroup_reduce to 32-lane butterfly gpu.shuffle ops before
+  // ConvertGpuOpsToNVVMOps, which marks subgroup_reduce illegal.
+  {
+    RewritePatternSet patterns(context);
+    populateGpuBreakDownSubgroupReducePatterns(patterns,
+                                               /*maxShuffleBitwidth=*/32);
+    populateGpuLowerSubgroupReduceToShufflePatterns(patterns,
+                                                    /*subgroupSize=*/32,
+                                                    /*shuffleBitwidth=*/32);
+    populateGpuLowerClusteredSubgroupReduceToShufflePatterns(
+        patterns, /*subgroupSize=*/32, /*shuffleBitwidth=*/32);
+    (void)applyPatternsGreedily(*device, std::move(patterns));
+  }
+
   PassManager pm(context, ModuleOp::getOperationName());
 
   GpuNVVMAttachTargetOptions attach;
