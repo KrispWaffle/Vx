@@ -14,6 +14,9 @@
 // CHECK-NEXT: {{^}}nn_top_k 8 of 128, all below 0: ok{{$}}
 // CHECK-NEXT: {{^}}nn_top_k 4 of 256: ok{{$}}
 // CHECK-NEXT: {{^}}nn_top_k 5 of 5, with equal values: ok{{$}}
+// CHECK-NEXT: {{^}}nn_top_k 10 of 512: ok{{$}}
+// CHECK-NEXT: {{^}}nn_top_k 10 of 512, with equal values: ok{{$}}
+// CHECK-NEXT: {{^}}nn_top_k 10 of 1024: ok{{$}}
 // CHECK-NEXT: {{^}}nn_norm_rope_and_store q, 32 heads of 128: ok{{$}}
 // CHECK-NEXT: {{^}}nn_norm_rope_and_store k cache, 4 heads of 128: ok{{$}}
 // CHECK-NEXT: {{^}}nn_norm_rope_and_store v cache, 4 heads of 128: ok{{$}}
@@ -326,6 +329,9 @@ fn main() -> i32 {
   check_top_k("nn_top_k 8 of 128, all below 0", 128, 8, 5u32, false, -5.0);
   check_top_k("nn_top_k 4 of 256", 256, 4, 3u32, false, 0.0);
   check_top_k("nn_top_k 5 of 5, with equal values", 5, 5, 4u32, true, 0.0);
+  check_top_k("nn_top_k 10 of 512", 512, 10, 6u32, false, 0.0);
+  check_top_k("nn_top_k 10 of 512, with equal values", 512, 10, 7u32, true, 0.0);
+  check_top_k("nn_top_k 10 of 1024", 1024, 10, 8u32, false, -2.0);
   check_norm_rope(32, 4, 128, 37, 64);
   check_norm_rope(14, 2, 64, 0, 8);
   check_moe(32, 8, 96, 512);

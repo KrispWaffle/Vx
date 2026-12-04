@@ -69,6 +69,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -197,6 +198,9 @@ const DriverApi *load_driver_api() {
    reports a fault: before a copy to the host, a free, and at exit.
    `VX_CUDA_SYNC=1` waits after each launch instead, which names the kernel
    that faulted. */
+static constexpr int kFastUnwaitedDevices = 64;
+static std::atomic<const char *> unwaited_fast[kFastUnwaitedDevices];
+static std::atomic<bool> unwaited_any{false};
 static std::mutex unwaited_mutex;
 static std::unordered_map<int, std::string> unwaited;
 
@@ -251,10 +255,24 @@ refuse_in_recording(const char *what,
 /// Waits for every kernel that a GPU started. Stops the program if one
 /// faulted.
 static void wait_for_device() {
+  if (!unwaited_any.load(std::memory_order_acquire)) {
+    return;
+  }
+  unwaited_any.store(false, std::memory_order_relaxed);
   std::unordered_map<int, std::string> started;
+  for (int d = 0; d < kFastUnwaitedDevices; ++d) {
+    const char *name =
+        unwaited_fast[d].exchange(nullptr, std::memory_order_acq_rel);
+    if (name) {
+      started[d] = name;
+    }
+  }
   {
     std::lock_guard<std::mutex> lock(unwaited_mutex);
-    started.swap(unwaited);
+    for (auto &[device, name] : unwaited) {
+      started[device] = std::move(name);
+    }
+    unwaited.clear();
   }
   if (started.empty()) {
     return;
@@ -329,11 +347,17 @@ static void started_kernel(const char *name) {
   if (caller_stream) {
     last_on_stream = name;
   }
-  std::lock_guard<std::mutex> lock(unwaited_mutex);
   // A fault of a kernel that nothing waited for is reported at exit.
   static const bool at_exit = atexit(wait_for_device) == 0;
   (void)at_exit;
+  if (device >= 0 && device < kFastUnwaitedDevices) {
+    unwaited_fast[device].store(name, std::memory_order_release);
+    unwaited_any.store(true, std::memory_order_release);
+    return;
+  }
+  std::lock_guard<std::mutex> lock(unwaited_mutex);
   unwaited[device] = name;
+  unwaited_any.store(true, std::memory_order_release);
 }
 
 /// Device memory of `bytes`: in stream order on the caller's stream, if the
@@ -361,6 +385,7 @@ struct CopyInFlight {
 };
 static std::mutex copies_mutex;
 static std::unordered_map<void *, CopyInFlight> copies_in_flight;
+static std::atomic<size_t> copies_in_flight_count{0};
 
 /// The copy stream of the current GPU. It does not wait for the legacy default
 /// stream, so a copy runs while a kernel runs.
@@ -379,6 +404,9 @@ static cudaStream_t copy_stream() {
 
 /// The event of the copy into `ptr`, or null if no copy into it may still run.
 static cudaEvent_t copy_into(void *ptr) {
+  if (copies_in_flight_count.load(std::memory_order_acquire) == 0) {
+    return nullptr;
+  }
   std::lock_guard<std::mutex> lock(copies_mutex);
   auto found = copies_in_flight.find(ptr);
   return found == copies_in_flight.end() ? nullptr : found->second.event;
@@ -393,6 +421,9 @@ static void stream_waits_for_copy(cudaStream_t stream, void *ptr) {
 
 /// Waits on the host for the copy into `ptr`, and forgets the copy.
 static void finish_copy_into(void *ptr) {
+  if (copies_in_flight_count.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   cudaEvent_t event = nullptr;
   {
     std::lock_guard<std::mutex> lock(copies_mutex);
@@ -402,6 +433,8 @@ static void finish_copy_into(void *ptr) {
     }
     event = found->second.event;
     copies_in_flight.erase(found);
+    copies_in_flight_count.store(copies_in_flight.size(),
+                                 std::memory_order_release);
   }
   VX_CUDA_CHECK(cudaEventSynchronize(event));
   VX_CUDA_CHECK(cudaEventDestroy(event));
@@ -409,6 +442,9 @@ static void finish_copy_into(void *ptr) {
 
 /// Forgets the copies that ended.
 static void forget_ended_copies() {
+  if (copies_in_flight_count.load(std::memory_order_acquire) == 0) {
+    return;
+  }
   std::lock_guard<std::mutex> lock(copies_mutex);
   for (auto it = copies_in_flight.begin(); it != copies_in_flight.end();) {
     if (cudaEventQuery(it->second.event) == cudaSuccess) {
@@ -418,6 +454,8 @@ static void forget_ended_copies() {
       ++it;
     }
   }
+  copies_in_flight_count.store(copies_in_flight.size(),
+                               std::memory_order_release);
 }
 
 /* A `select` waits for the end of a copy through these two calls. The Vx
@@ -778,6 +816,10 @@ static void require_primary_context(const char *why) {
   if (!d || d->CtxGetCurrent(&current) != CUDA_SUCCESS || !current) {
     return;
   }
+  static thread_local CUcontext verified_primary = nullptr;
+  if (current == verified_primary) {
+    return;
+  }
   CUdevice device = 0;
   CUcontext primary = nullptr;
   if (d->CtxGetDevice(&device) != CUDA_SUCCESS ||
@@ -796,6 +838,7 @@ static void require_primary_context(const char *why) {
             why, (int)device);
     abort();
   }
+  verified_primary = primary;
 }
 
 bool select_device(int32_t topology_id, const char *why) {
@@ -1371,6 +1414,8 @@ void *vx_plugin_alloc_and_transfer_async(size_t bytes, void *host_ptr,
   VX_CUDA_CHECK(cudaEventRecord(event, stream));
   std::lock_guard<std::mutex> lock(copies_mutex);
   copies_in_flight[device_ptr] = {event, stream};
+  copies_in_flight_count.store(copies_in_flight.size(),
+                               std::memory_order_release);
   return device_ptr;
 }
 
@@ -1470,21 +1515,167 @@ static bool is_ptx(const void *payload, size_t payload_size) {
   return !format || strcmp(format, "ptx") == 0;
 }
 
+/// Parsed payload metadata cached once per static dispatch payload so hot
+/// launches never re-scan multi-megabyte embedded PTX blobs or re-call dladdr.
+struct PayloadMeta {
+  const void *payload;
+  size_t payload_size;
+  bool has_remote_worker;
+  bool has_gemm_kind;
+  const char *image;
+  bool is_ptx_image;
+  int32_t topology;
+  const char *grid_spec;
+  const char *block_spec;
+  bool grid_loops;
+  const char *launch_spec;
+  unsigned shared_bytes;
+  bool waits_early;
+  const void *library;
+};
+
+struct PayloadKey {
+  const void *payload;
+  size_t payload_size;
+  bool operator==(const PayloadKey &o) const {
+    return payload == o.payload && payload_size == o.payload_size;
+  }
+};
+
+struct PayloadKeyHash {
+  size_t operator()(const PayloadKey &k) const {
+    return std::hash<const void *>()(k.payload) ^
+           (std::hash<size_t>()(k.payload_size) << 1);
+  }
+};
+
+static const PayloadMeta &get_payload_meta(const void *payload,
+                                           size_t payload_size) {
+  static thread_local std::unordered_map<const void *, const PayloadMeta *>
+      tl_meta;
+  auto tl_it = tl_meta.find(payload);
+  if (tl_it != tl_meta.end() && tl_it->second->payload_size == payload_size) {
+    return *tl_it->second;
+  }
+
+  static std::mutex meta_mutex;
+  static std::unordered_map<PayloadKey, std::unique_ptr<PayloadMeta>,
+                            PayloadKeyHash>
+      meta_cache;
+  const PayloadMeta *entry = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(meta_mutex);
+    PayloadKey key{payload, payload_size};
+    auto it = meta_cache.find(key);
+    if (it != meta_cache.end()) {
+      entry = it->second.get();
+    } else {
+      auto m = std::make_unique<PayloadMeta>();
+      m->payload = payload;
+      m->payload_size = payload_size;
+      const vx_manifest &manifest = vx_routing_manifest();
+      m->has_remote_worker =
+          manifest.count > 0 &&
+          vx_routing_worker_for_payload(payload, payload_size) != nullptr;
+      m->has_gemm_kind =
+          vx_payload_field(payload, payload_size, "kind=") != nullptr;
+      m->image = vx_payload_field(payload, payload_size, "image=");
+      m->is_ptx_image = m->image && *m->image && is_ptx(payload, payload_size);
+      m->topology = vx_payload_topology(payload, payload_size);
+      m->grid_spec = vx_payload_field(payload, payload_size, "grid=");
+      m->block_spec = vx_payload_field(payload, payload_size, "block=");
+      m->grid_loops =
+          vx_payload_field(payload, payload_size, "grid_loops=") != nullptr;
+      m->launch_spec = vx_payload_field(payload, payload_size, "launch=");
+      m->shared_bytes = dynamic_shared_bytes(payload, payload_size);
+      m->waits_early =
+          vx_payload_field(payload, payload_size,
+                           "waits_for_earlier_kernels=") != nullptr;
+      m->library = vx_payload_library(payload);
+      entry = m.get();
+      meta_cache.emplace(key, std::move(m));
+    }
+  }
+  tl_meta[payload] = entry;
+  return *entry;
+}
+
+static inline int cached_launch_shape(const PayloadMeta &meta,
+                                      void *const *device_args,
+                                      const int32_t *arg_tags, int64_t num_args,
+                                      unsigned grid[3], unsigned *block,
+                                      char *why, size_t why_size) {
+  static const long limits[3] = {2147483647L, 65535L, 65535L};
+  const char *at = meta.grid_spec;
+  const char *block_text = meta.block_spec;
+  if (!at || !block_text) {
+    return 0;
+  }
+  const bool loops = meta.grid_loops;
+  for (int axis = 0; axis < 3; ++axis) {
+    long n = *at ? vx_launch_size(&at, device_args, arg_tags, num_args) : 1;
+    if (loops) {
+      n = n < 1 ? 1 : n > limits[axis] ? limits[axis] : n;
+    } else if (n < 1 || n > limits[axis]) {
+      snprintf(why, why_size,
+               "grid axis %d has %ld blocks, and a GPU launches 1 to %ld on "
+               "that axis",
+               axis, n, limits[axis]);
+      return -1;
+    }
+    grid[axis] = (unsigned)n;
+  }
+  long threads = vx_launch_size(&block_text, device_args, arg_tags, num_args);
+  if (threads < 1 || threads > 1024) {
+    snprintf(why, why_size,
+             "a block of %ld threads, and a block holds 1 to 1024 threads",
+             threads);
+    return -1;
+  }
+  *block = (unsigned)threads;
+  return 1;
+}
+
+static inline long cached_launch_trip(const PayloadMeta &meta,
+                                      void *const *device_args,
+                                      const int32_t *arg_tags, int64_t num_args,
+                                      long *threads) {
+  const char *at = meta.launch_spec;
+  *threads = 0;
+  if (!at) {
+    return 0;
+  }
+  long trip = vx_launch_size(&at, device_args, arg_tags, num_args);
+  if (trip >= 0 && *at) {
+    *threads = vx_launch_size(&at, device_args, arg_tags, num_args);
+  }
+  return trip;
+}
+
+static bool starts_early_cached(const PayloadMeta &meta) {
+  static const bool asked = [] {
+    const char *on = getenv("VX_CUDA_PDL");
+    return on && strcmp(on, "1") == 0;
+  }();
+  if (!asked || early_refused.load(std::memory_order_relaxed) ||
+      !meta.waits_early)
+    return false;
+  if (driver().LaunchKernelEx)
+    return true;
+  static std::once_flag said;
+  std::call_once(said, [] {
+    fprintf(stderr, "[Vx CUDA] VX_CUDA_PDL=1 needs a CUDA 12 driver or later. "
+                    "Each kernel starts after the kernel before it ends.\n");
+  });
+  return false;
+}
+
 /// Run the kernel the payload carries, on this device.
-///
-/// The compiler compiles every self-contained device region to PTX and puts it
-/// in the dispatch payload (#251), so a region no vendor library can stand in
-/// for is no longer a region this backend has to refuse. `kind=matmul` still
-/// goes to cuBLAS -- it is measured faster than anything emitted here, and this
-/// is only reached once that route has declined.
-///
-/// Returns false when there is no image or it cannot be used, which leaves the
-/// caller's existing refusal in place rather than replacing one diagnostic with
-/// a worse one.
-bool run_device_image(const void *payload, size_t payload_size,
-                      void **device_args, const int32_t *arg_tags,
-                      int64_t num_args) {
-  const char *image = vx_payload_field(payload, payload_size, "image=");
+bool run_device_image(const PayloadMeta &meta, void **device_args,
+                      const int32_t *arg_tags, int64_t num_args) {
+  const void *payload = meta.payload;
+  const size_t payload_size = meta.payload_size;
+  const char *image = meta.image;
   const char *kernel_name = static_cast<const char *>(payload);
   if (!image || !*image || !cuda_available()) {
     return false;
@@ -1506,140 +1697,139 @@ bool run_device_image(const void *payload, size_t payload_size,
     /* The kernel with its Vx function and line, for messages. */
     std::string label;
   };
-  static std::unordered_map<std::string, Loaded> loaded;
-  /* Tasks (#1863) can dispatch from several threads at once. */
-  static std::mutex loaded_mutex;
-  std::unique_lock<std::mutex> lock(loaded_mutex);
-
   int device = 0;
   cudaGetDevice(&device);
-  char library[32];
-  snprintf(library, sizeof library, "%p", vx_payload_library(payload));
-  const std::string key =
-      std::string(kernel_name) + "@" + std::to_string(device) + "@" + library;
 
-  CUfunction fn = nullptr;
-  int declared = 0;
-  std::vector<long> align;
-  /* The entry in `loaded` keeps the text, so the pointer stays valid. */
-  const char *label = nullptr;
-  auto found = loaded.find(key);
-  if (found != loaded.end()) {
-    fn = found->second.fn;
-    declared = found->second.params;
-    align = found->second.align;
-    label = found->second.label.c_str();
+  struct TlLoaded {
+    size_t payload_size;
+    int device;
+    const Loaded *entry;
+  };
+  static thread_local std::unordered_map<const void *, TlLoaded> tl_loaded;
+  const Loaded *loaded_ptr = nullptr;
+  auto tl_it = tl_loaded.find(payload);
+  if (tl_it != tl_loaded.end() && tl_it->second.payload_size == payload_size &&
+      tl_it->second.device == device) {
+    loaded_ptr = tl_it->second.entry;
   } else {
-    const std::string first = label_of(payload, payload_size);
-    label = first.c_str();
-    if (recording()) {
-      char what[256];
-      snprintf(what, sizeof what,
-               "The first call of %s loaded its kernel image", label);
-      refuse_in_recording(what, "Call the function once before the recording.");
-    }
-    /* The driver API needs a current context. The runtime API creates the
-       primary one lazily, and this is the idiom that forces it: without it
-       cuModuleLoadData returns CUDA_ERROR_INVALID_CONTEXT on a dispatch that
-       happens to be the first CUDA call of the process. */
-    cudaFree(nullptr);
+    static std::unordered_map<std::string, std::unique_ptr<Loaded>> loaded;
+    /* Tasks (#1863) can dispatch from several threads at once. */
+    static std::mutex loaded_mutex;
+    std::unique_lock<std::mutex> lock(loaded_mutex);
 
-    CUmodule mod = nullptr;
-    /* PTX, so the driver JITs it here -- once per process per device, which is
-       why this is cached rather than done per dispatch. The cost buys an image
-       that needs no `ptxas` anywhere and stays loadable on a newer device.
+    char library[32];
+    snprintf(library, sizeof library, "%p", meta.library);
+    const std::string key =
+        std::string(kernel_name) + "@" + std::to_string(device) + "@" + library;
 
-       VX_MAXRREG caps the per-thread registers the JIT may use. The knob
-       exists because ptxas took a split-K kernel to 255 registers
-       -- the architectural ceiling, with spill traffic in the hot chain -- and
-       the register/occupancy trade is a measurement, not a guess: a cap buys
-       resident warps at the price of more spills, and only the device clock
-       says which side wins. */
-    CUresult rc;
-    const char *maxrreg = getenv("VX_MAXRREG");
-    if (maxrreg && *maxrreg) {
-      unsigned int cap = (unsigned int)atoi(maxrreg);
-      CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
-      void *vals[1] = {(void *)(uintptr_t)cap};
-      rc = driver().ModuleLoadDataEx(&mod, image, 1, opts, vals);
-      if (verbose()) {
-        fprintf(stderr, "[Vx CUDA] JIT register cap: %u (VX_MAXRREG)\n", cap);
-      }
+    auto found = loaded.find(key);
+    if (found != loaded.end()) {
+      loaded_ptr = found->second.get();
     } else {
-      rc = driver().ModuleLoadData(&mod, image);
-    }
-    if (rc != CUDA_SUCCESS) {
-      const char *name = nullptr;
-      driver().GetErrorName(rc, &name);
-      // A launch does not wait for the GPU, so a fault of an earlier kernel
-      // shows up here, at the next call to the driver.
-      if (rc == CUDA_ERROR_ILLEGAL_ADDRESS || rc == CUDA_ERROR_LAUNCH_FAILED ||
-          rc == CUDA_ERROR_MISALIGNED_ADDRESS ||
-          rc == CUDA_ERROR_ILLEGAL_INSTRUCTION ||
-          rc == CUDA_ERROR_HARDWARE_STACK_ERROR ||
-          rc == CUDA_ERROR_INVALID_ADDRESS_SPACE ||
-          rc == CUDA_ERROR_INVALID_PC || rc == CUDA_ERROR_ASSERT) {
-        fprintf(stderr,
-                "[Vx CUDA] FATAL: an earlier kernel failed on the GPU: %s.\n"
-                "          The error showed when the device image for %s "
-                "loaded. A common cause\n"
-                "          is a kernel that uses memory the GPU cannot reach, "
-                "such as a pointer to\n"
-                "          host memory.\n",
-                name ? name : "?", label);
-        abort();
+      const std::string first = label_of(payload, payload_size);
+      const char *first_label = first.c_str();
+      if (recording()) {
+        char what[256];
+        snprintf(what, sizeof what,
+                 "The first call of %s loaded its kernel image", first_label);
+        refuse_in_recording(what, "Call the function once before the recording.");
       }
-      fprintf(stderr,
-              "[Vx CUDA] FATAL: the device image for %s did not load: %s.\n"
-              "          It was compiled for %s. A known cause is an "
-              "unresolved `__nv_` symbol\n"
-              "          (libdevice was not linked -- set VX_LIBDEVICE).\n",
-              label, name ? name : "?",
-              vx_payload_field(payload, payload_size, "chip=")
-                  ? vx_payload_field(payload, payload_size, "chip=")
-                  : "sm_80");
-      abort();
-    }
-    rc = driver().ModuleGetFunction(&fn, mod, kernel_name);
-    if (rc != CUDA_SUCCESS) {
-      fprintf(stderr,
-              "[Vx CUDA] FATAL: the device image loaded but has no entry "
-              "named %s.\n",
-              label);
-      abort();
-    }
-    /* Dynamic shared memory over 48 KiB needs the kernel's permission, given
-       once (#1984). */
-    const unsigned shared = dynamic_shared_bytes(payload, payload_size);
-    if (shared > 48 * 1024) {
-      rc = driver().FuncSetAttribute(
-          fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)shared);
+      /* The driver API needs a current context. The runtime API creates the
+         primary one lazily, and this is the idiom that forces it: without it
+         cuModuleLoadData returns CUDA_ERROR_INVALID_CONTEXT on a dispatch that
+         happens to be the first CUDA call of the process. */
+      cudaFree(nullptr);
+
+      CUmodule mod = nullptr;
+      CUresult rc;
+      const char *maxrreg = getenv("VX_MAXRREG");
+      if (maxrreg && *maxrreg) {
+        unsigned int cap = (unsigned int)atoi(maxrreg);
+        CUjit_option opts[1] = {CU_JIT_MAX_REGISTERS};
+        void *vals[1] = {(void *)(uintptr_t)cap};
+        rc = driver().ModuleLoadDataEx(&mod, image, 1, opts, vals);
+        if (verbose()) {
+          fprintf(stderr, "[Vx CUDA] JIT register cap: %u (VX_MAXRREG)\n", cap);
+        }
+      } else {
+        rc = driver().ModuleLoadData(&mod, image);
+      }
       if (rc != CUDA_SUCCESS) {
-        int most = 0;
-        cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin,
-                               device);
         const char *name = nullptr;
         driver().GetErrorName(rc, &name);
+        if (rc == CUDA_ERROR_ILLEGAL_ADDRESS || rc == CUDA_ERROR_LAUNCH_FAILED ||
+            rc == CUDA_ERROR_MISALIGNED_ADDRESS ||
+            rc == CUDA_ERROR_ILLEGAL_INSTRUCTION ||
+            rc == CUDA_ERROR_HARDWARE_STACK_ERROR ||
+            rc == CUDA_ERROR_INVALID_ADDRESS_SPACE ||
+            rc == CUDA_ERROR_INVALID_PC || rc == CUDA_ERROR_ASSERT) {
+          fprintf(stderr,
+                  "[Vx CUDA] FATAL: an earlier kernel failed on the GPU: %s.\n"
+                  "          The error showed when the device image for %s "
+                  "loaded. A common cause\n"
+                  "          is a kernel that uses memory the GPU cannot reach, "
+                  "such as a pointer to\n"
+                  "          host memory.\n",
+                  name ? name : "?", first_label);
+          abort();
+        }
         fprintf(stderr,
-                "[Vx CUDA] FATAL: %s needs %u bytes of shared memory, and GPU "
-                "%d gives a block at most %d: %s.\n",
-                label, shared, device, most, name ? name : "?");
+                "[Vx CUDA] FATAL: the device image for %s did not load: %s.\n"
+                "          It was compiled for %s. A known cause is an "
+                "unresolved `__nv_` symbol\n"
+                "          (libdevice was not linked -- set VX_LIBDEVICE).\n",
+                first_label, name ? name : "?",
+                vx_payload_field(payload, payload_size, "chip=")
+                    ? vx_payload_field(payload, payload_size, "chip=")
+                    : "sm_80");
         abort();
       }
+      CUfunction fn = nullptr;
+      rc = driver().ModuleGetFunction(&fn, mod, kernel_name);
+      if (rc != CUDA_SUCCESS) {
+        fprintf(stderr,
+                "[Vx CUDA] FATAL: the device image loaded but has no entry "
+                "named %s.\n",
+                first_label);
+        abort();
+      }
+      const unsigned shared = meta.shared_bytes;
+      if (shared > 48 * 1024) {
+        rc = driver().FuncSetAttribute(
+            fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)shared);
+        if (rc != CUDA_SUCCESS) {
+          int most = 0;
+          cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                 device);
+          const char *name = nullptr;
+          driver().GetErrorName(rc, &name);
+          fprintf(stderr,
+                  "[Vx CUDA] FATAL: %s needs %u bytes of shared memory, and GPU "
+                  "%d gives a block at most %d: %s.\n",
+                  first_label, shared, device, most, name ? name : "?");
+          abort();
+        }
+      }
+      auto entry = std::make_unique<Loaded>();
+      entry->fn = fn;
+      entry->params = vx_launch_entry_param_count(image, kernel_name);
+      entry->align.assign(entry->params > 0 ? entry->params : 0, 0);
+      vx_launch_param_aligns(image, kernel_name, entry->align.data(),
+                             (int)entry->align.size());
+      entry->label = first;
+      loaded_ptr = entry.get();
+      loaded.emplace(key, std::move(entry));
     }
-    declared = vx_launch_entry_param_count(image, kernel_name);
-    align.assign(declared > 0 ? declared : 0, 0);
-    vx_launch_param_aligns(image, kernel_name, align.data(), (int)align.size());
-    found = loaded.emplace(key, Loaded{fn, declared, align, first}).first;
-    label = found->second.label.c_str();
+    tl_loaded[payload] = TlLoaded{payload_size, device, loaded_ptr};
   }
-  lock.unlock();
+
+  CUfunction fn = loaded_ptr->fn;
+  const int declared = loaded_ptr->params;
+  const std::vector<long> &align = loaded_ptr->align;
+  const char *label = loaded_ptr->label.c_str();
 
   vx_launch_params params;
   if (!vx_launch_build_params(device_args, arg_tags, num_args, &params)) {
-    /* Not fatal: a slot output is the one argument shape that cannot be
-       marshalled, and that is a known gap rather than a broken program. The
-       caller's refusal says so. */
     if (verbose()) {
       fprintf(stderr,
               "[Vx CUDA] %s has an argument this path cannot marshal (a "
@@ -1649,10 +1839,6 @@ bool run_device_image(const void *payload, size_t payload_size,
     return false;
   }
 
-  /* The signature is right here in the image, so there is no reason to launch
-     on faith. `cuLaunchKernel` cannot check a parameter array against the
-     kernel it launches: too few, and the kernel reads parameters that were
-     never written, which is a wrong answer rather than an error. */
   if (declared != params.count) {
     fprintf(stderr,
             "[Vx CUDA] FATAL: %s declares %d parameters and its arguments "
@@ -1670,7 +1856,6 @@ bool run_device_image(const void *payload, size_t payload_size,
   if (misaligned >= 0) {
     uintptr_t at;
     memcpy(&at, params.params[misaligned], sizeof at);
-    /* The argument that the PTX parameter is a field of, counted from 0. */
     int64_t arg = 0;
     for (int first = 0; arg < num_args; ++arg) {
       first += vx_launch_param_width(arg_tags[arg]);
@@ -1690,23 +1875,11 @@ bool run_device_image(const void *payload, size_t payload_size,
     abort();
   }
 
-  /* One thread by default. Nothing in a serial region indexes by thread --
-     the outliner produces a serial loop nest -- so a wider launch would run
-     the whole computation once per thread over the same output and race.
-
-     `launch=` changes that: it is the trip count of a loop the frontend
-     proved disjoint and the device pipeline grid-strided (#251). A strided
-     kernel is correct under ANY configuration -- each thread walks
-     gtid, gtid+stride, ... -- so the field is a sizing hint with a
-     correctness floor. One iteration per thread up to a block of 128, then
-     enough blocks to cover the rest; the grid stride absorbs any remainder
-     and any cap. */
   unsigned grid = 1, block = 1;
   unsigned shape[3] = {1, 1, 1};
   char why[160];
-  const int set_by_program =
-      vx_launch_shape(payload, payload_size, device_args, arg_tags, num_args,
-                      shape, &block, why, sizeof why);
+  const int set_by_program = cached_launch_shape(
+      meta, device_args, arg_tags, num_args, shape, &block, why, sizeof why);
   if (set_by_program < 0) {
     fprintf(stderr, "[Vx CUDA] FATAL: %s: %s\n", label, why);
     abort();
@@ -1715,8 +1888,8 @@ bool run_device_image(const void *payload, size_t payload_size,
     grid = shape[0];
   } else {
     long t = 0;
-    long trip = vx_launch_trip(payload, payload_size, device_args, arg_tags,
-                               num_args, &t);
+    long trip =
+        cached_launch_trip(meta, device_args, arg_tags, num_args, &t);
     if (trip < 0 || t < 0) {
       fprintf(stderr,
               "[Vx CUDA] FATAL: %s: `launch=` names a launch value that is "
@@ -1725,9 +1898,6 @@ bool run_device_image(const void *payload, size_t payload_size,
       abort();
     }
     if (t != 0) {
-      /* Two-level "B,T" (Vx#379): B is a block count -- the block loop
-         strides by gridDim, so capping it is correct, not lossy -- and T is
-         the block shape the compiler suggested. */
       if (trip > 0 && t > 0) {
         grid = trip > 4096 ? 4096u : (unsigned)trip;
         block = t > 1024 ? 1024u : (unsigned)t;
@@ -1738,11 +1908,6 @@ bool run_device_image(const void *payload, size_t payload_size,
       grid = need > 4096 ? 4096u : (unsigned)need;
     }
   }
-  /* Device-side timing, on request. Wall clock cannot see this kernel any
-     more: at 128 blocks a sweep's whole device time is ~50 ms under
-     ~300 ms of rented-pod host jitter, and one outlier fit a NEGATIVE
-     per-K slope. CUDA events are stamped by the device, so they are immune
-     to everything the host does between enqueue and sync. */
   const bool time_kernel = getenv("VX_TIME_KERNEL") != nullptr;
   if (time_kernel && recording()) {
     refuse_in_recording("VX_TIME_KERNEL waits for each kernel",
@@ -1750,11 +1915,6 @@ bool run_device_image(const void *payload, size_t payload_size,
   }
   cudaEvent_t t0 = nullptr, t1 = nullptr;
   if (time_kernel) {
-    /* The occupancy the DRIVER computed for this function as it will actually
-       launch -- not what ptxas said offline. The 108-vs-109-block cliff on the
-       A100 said one block per SM; this is the number that says whether that is
-       the driver's decision or contention, without a profiler (rented pods
-       refuse the performance counters: ERR_NVGPUCTRPERM). */
     int resident = 0;
     if (driver().OccupancyMaxActiveBlocksPerMultiprocessor(
             &resident, fn, (int)block, 0) == CUDA_SUCCESS) {
@@ -1769,7 +1929,7 @@ bool run_device_image(const void *payload, size_t payload_size,
   CUresult rc = CUDA_SUCCESS;
   bool plain = true;
   const char *early_error = nullptr;
-  if (starts_early(payload, payload_size)) {
+  if (starts_early_cached(meta)) {
     CUlaunchAttribute early{};
     early.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
     early.value.programmaticStreamSerializationAllowed = 1;
@@ -1780,15 +1940,13 @@ bool run_device_image(const void *payload, size_t payload_size,
     config.blockDimX = block;
     config.blockDimY = 1;
     config.blockDimZ = 1;
-    config.sharedMemBytes = dynamic_shared_bytes(payload, payload_size);
+    config.sharedMemBytes = meta.shared_bytes;
     config.hStream = (CUstream)caller_stream;
     config.attrs = &early;
     config.numAttrs = 1;
     rc = driver().LaunchKernelEx(&config, fn, params.params, nullptr);
     plain = rc != CUDA_SUCCESS;
     if (plain) {
-      // A plain launch is still correct: the wait in the kernel then finds
-      // the kernels before it ended.
       early_refused.store(true, std::memory_order_relaxed);
       driver().GetErrorName(rc, &early_error);
       early_error = early_error ? early_error : "?";
@@ -1804,8 +1962,8 @@ bool run_device_image(const void *payload, size_t payload_size,
   }
   if (plain) {
     rc = driver().LaunchKernel(fn, grid, shape[1], shape[2], block, 1, 1,
-                               dynamic_shared_bytes(payload, payload_size),
-                               (CUstream)caller_stream, params.params, nullptr);
+                               meta.shared_bytes, (CUstream)caller_stream,
+                               params.params, nullptr);
   }
   if (rc != CUDA_SUCCESS) {
     const char *name = nullptr;
@@ -1827,8 +1985,6 @@ bool run_device_image(const void *payload, size_t payload_size,
     cudaEventSynchronize(t1);
     float ms = 0.0f;
     cudaEventElapsedTime(&ms, t0, t1);
-    /* Always printed when asked for, independent of verbose(): asking to time
-       the kernel IS asking for this line, and a harness greps for it. */
     fprintf(stderr, "[Vx CUDA] %s device time %.3f ms (%ux%u threads)\n",
             kernel_name, ms, grid, block);
     cudaEventDestroy(t0);
@@ -1849,15 +2005,18 @@ uint64_t vx_plugin_dispatch_async(const void *binary_payload,
                                   const int32_t *arg_tags, int64_t num_args) {
   const char *kernel_name = static_cast<const char *>(binary_payload);
   auto label = [&] { return label_of(binary_payload, payload_size); };
+  const PayloadMeta &meta = get_payload_meta(binary_payload, payload_size);
 
-  if (vx_routing_try_dispatch(binary_payload, payload_size, device_args,
+  if (meta.has_remote_worker &&
+      vx_routing_try_dispatch(binary_payload, payload_size, device_args,
                               arg_tags, num_args)) {
     return 1;
   }
 
   // The kernel and every copy below wait for the copies of `transfer_async`
   // into the operands. They all go on the caller's stream.
-  if (cuda_available()) {
+  if (cuda_available() &&
+      copies_in_flight_count.load(std::memory_order_acquire) != 0) {
     for (int64_t i = 0; i < num_args; ++i) {
       if (VX_ABI_KIND(arg_tags[i]) != VX_ABI_KIND_MEMREF || !device_args[i]) {
         continue;
@@ -1873,27 +2032,20 @@ uint64_t vx_plugin_dispatch_async(const void *binary_payload,
   }
 
   vx_gemm_plan plan;
-  if (vx_gemm_plan_decode(binary_payload, payload_size, device_args, arg_tags,
+  if (meta.has_gemm_kind &&
+      vx_gemm_plan_decode(binary_payload, payload_size, device_args, arg_tags,
                           num_args, &plan)) {
     if (cuda_available()) {
-      select_device(vx_payload_topology(binary_payload, payload_size),
-                    "dispatch");
+      select_device(meta.topology, "dispatch");
     }
     if (run_gemm(plan)) {
       return 1;
     }
-  } else if (vx_payload_field(binary_payload, payload_size, "image=") &&
-             is_ptx(binary_payload, payload_size)) {
-    /* Not a matmul, but the compiler emitted a kernel for it. This is the case
-       the header of this file said had to run on the host and could not. An
-       image for another GPU, such as MSL, runs on the host as if it had none.
-     */
+  } else if (meta.is_ptx_image) {
     if (cuda_available()) {
-      select_device(vx_payload_topology(binary_payload, payload_size),
-                    "dispatch");
+      select_device(meta.topology, "dispatch");
     }
-    if (run_device_image(binary_payload, payload_size, device_args, arg_tags,
-                         num_args)) {
+    if (run_device_image(meta, device_args, arg_tags, num_args)) {
       return 1;
     }
   } else if (verbose()) {

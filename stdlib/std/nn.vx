@@ -900,36 +900,108 @@ pub fn nn_argmax<M : Memory>(out : &mut Tensor<i32, [?], Memory::M>, logits : &T
 /// ids[j] is the index of the value of rank j, the largest first. Of two equal values, the one
 /// with the lower index comes first. weights[j] is the softmax of the k values:
 /// e^(logits[ids[j]]) over the sum of e^(logits[ids[i]]) for i below k. This is the softmax of
-/// all n values, with its k largest weights scaled to sum to 1, as in Qwen3. `n` is at most 256.
+/// all n values, with its k largest weights scaled to sum to 1, as in Qwen3. `n` is at most 2048.
 pub fn nn_top_k<M : Memory>(ids : &mut Tensor<i32, [?], Memory::M>, weights : &mut Tensor<f32, [?], Memory::M>, logits : &Tensor<f32, [?], Memory::M>, n : i32, k : i32) -> void {
-  assert(n > 0 && n <= 256 && k > 0 && k <= n, "nn_top_k: n must be 1 to 256, and k must be 1 to n");
+  assert(n > 0 && n <= 2048 && k > 0 && k <= n, "nn_top_k: n must be 1 to 2048, and k must be 1 to n");
   assert(logits.len() >= n && ids.len() >= k && weights.len() >= k, "nn_top_k: a tensor has too few values");
-  spawn on(Topology::Device) {
-    for b in 0..1 across blocks {
-      // The key of value i: its bits in an order that keeps the order of the values, then
-      // 255 - i, so that a lower index makes a larger key.
-      let mut keys = unsafe { Tensor<i64, [256], Memory::SMEM>::uninit() };
-      for l in 0..256 across lanes {
-        if l < n {
-          let bits = logits[l].to_bits() as i32;
-          let mut order = bits;
-          if bits < 0 {
-            order = bits ^ 2147483647;
+  if n <= 256 {
+    spawn on(Topology::Device) {
+      for b in 0..1 across blocks {
+        // The key of value i: its bits in an order that keeps the order of the values, then
+        // 255 - i, so that a lower index makes a larger key.
+        let mut keys = unsafe { Tensor<i64, [256], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          if l < n {
+            let bits = logits[l].to_bits() as i32;
+            let mut order = bits;
+            if bits < 0 {
+              order = bits ^ 2147483647;
+            }
+            keys[l] = (order as i64) * 4294967296 + ((255 - l) as i64);
           }
-          keys[l] = (order as i64) * 4294967296 + ((255 - l) as i64);
+        }
+        lanes::sort_descending(&mut keys, n);
+        for l in 0..256 across lanes {
+          if l < k {
+            let m = logits[255 - ((keys[0] & 255) as i32)];
+            let mut total : f32 = 0.0;
+            for t in 0..k {
+              total = total + (logits[255 - ((keys[t] & 255) as i32)] - m).fast_exp();
+            }
+            let id = 255 - ((keys[l] & 255) as i32);
+            ids[l] = id;
+            weights[l] = (logits[id] - m).fast_exp() / total;
+          }
         }
       }
-      lanes::sort_descending(&mut keys, n);
-      for l in 0..256 across lanes {
-        if l < k {
-          let m = logits[255 - ((keys[0] & 255) as i32)];
-          let mut total : f32 = 0.0;
-          for t in 0..k {
-            total = total + (logits[255 - ((keys[t] & 255) as i32)] - m).fast_exp();
+    }
+  } else if n <= 512 {
+    spawn on(Topology::Device) {
+      for b in 0..1 across blocks {
+        let mut keys = unsafe { Tensor<i64, [512], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          for s in 0..2 {
+            let j = l + s * 256;
+            if j < n {
+              let bits = logits[j].to_bits() as i32;
+              let mut order = bits;
+              if bits < 0 {
+                order = bits ^ 2147483647;
+              }
+              keys[j] = (order as i64) * 4294967296 + ((511 - j) as i64);
+            }
           }
-          let id = 255 - ((keys[l] & 255) as i32);
-          ids[l] = id;
-          weights[l] = (logits[id] - m).fast_exp() / total;
+        }
+        lanes::sort_descending(&mut keys, n);
+        for l in 0..256 across lanes {
+          for s in 0..2 {
+            let j = l + s * 256;
+            if j < k {
+              let m = logits[511 - ((keys[0] & 511) as i32)];
+              let mut total : f32 = 0.0;
+              for t in 0..k {
+                total = total + (logits[511 - ((keys[t] & 511) as i32)] - m).fast_exp();
+              }
+              let id = 511 - ((keys[j] & 511) as i32);
+              ids[j] = id;
+              weights[j] = (logits[id] - m).fast_exp() / total;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    spawn on(Topology::Device) {
+      for b in 0..1 across blocks {
+        let mut keys = unsafe { Tensor<i64, [2048], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          for s in 0..8 {
+            let j = l + s * 256;
+            if j < n {
+              let bits = logits[j].to_bits() as i32;
+              let mut order = bits;
+              if bits < 0 {
+                order = bits ^ 2147483647;
+              }
+              keys[j] = (order as i64) * 4294967296 + ((2047 - j) as i64);
+            }
+          }
+        }
+        lanes::sort_descending(&mut keys, n);
+        for l in 0..256 across lanes {
+          for s in 0..8 {
+            let j = l + s * 256;
+            if j < k {
+              let m = logits[2047 - ((keys[0] & 2047) as i32)];
+              let mut total : f32 = 0.0;
+              for t in 0..k {
+                total = total + (logits[2047 - ((keys[t] & 2047) as i32)] - m).fast_exp();
+              }
+              let id = 2047 - ((keys[j] & 2047) as i32);
+              ids[j] = id;
+              weights[j] = (logits[id] - m).fast_exp() / total;
+            }
+          }
         }
       }
     }
@@ -3048,33 +3120,105 @@ pub fn nn_argmax_rows<M : Memory>(out : &mut Tensor<i32, [?], Memory::M>, logits
 /// The router of n positions, as `nn_top_k` for each: ids[t] and weights[t] get the k experts of
 /// logits[t].
 pub fn nn_top_k_rows<M : Memory>(ids : &mut Tensor<i32, [?, ?], Memory::M>, weights : &mut Tensor<f32, [?, ?], Memory::M>, logits : &Tensor<f32, [?, ?], Memory::M>, n : i32, count : i32, k : i32) -> void {
-  assert(count > 0 && count <= 256 && k > 0 && k <= count, "nn_top_k_rows: count must be 1 to 256, and k must be 1 to count");
+  assert(count > 0 && count <= 2048 && k > 0 && k <= count, "nn_top_k_rows: count must be 1 to 2048, and k must be 1 to count");
   assert(logits.extent(1) >= count && ids.extent(1) >= k && weights.extent(1) >= k, "nn_top_k_rows: a row has too few values");
   assert(n > 0 && logits.extent(0) >= n && ids.extent(0) >= n && weights.extent(0) >= n, "nn rows: each tensor needs n rows");
-  spawn on(Topology::Device) {
-    for t in 0..n across blocks {
-      let mut keys = unsafe { Tensor<i64, [256], Memory::SMEM>::uninit() };
-      for l in 0..256 across lanes {
-        if l < count {
-          let bits = logits[t][l].to_bits() as i32;
-          let mut order = bits;
-          if bits < 0 {
-            order = bits ^ 2147483647;
+  if count <= 256 {
+    spawn on(Topology::Device) {
+      for t in 0..n across blocks {
+        let mut keys = unsafe { Tensor<i64, [256], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          if l < count {
+            let bits = logits[t][l].to_bits() as i32;
+            let mut order = bits;
+            if bits < 0 {
+              order = bits ^ 2147483647;
+            }
+            keys[l] = (order as i64) * 4294967296 + ((255 - l) as i64);
           }
-          keys[l] = (order as i64) * 4294967296 + ((255 - l) as i64);
+        }
+        lanes::sort_descending(&mut keys, count);
+        for l in 0..256 across lanes {
+          if l < k {
+            let m = logits[t][255 - ((keys[0] & 255) as i32)];
+            let mut total : f32 = 0.0;
+            for e in 0..k {
+              total = total + (logits[t][255 - ((keys[e] & 255) as i32)] - m).fast_exp();
+            }
+            let id = 255 - ((keys[l] & 255) as i32);
+            ids[t][l] = id;
+            weights[t][l] = (logits[t][id] - m).fast_exp() / total;
+          }
         }
       }
-      lanes::sort_descending(&mut keys, count);
-      for l in 0..256 across lanes {
-        if l < k {
-          let m = logits[t][255 - ((keys[0] & 255) as i32)];
-          let mut total : f32 = 0.0;
-          for e in 0..k {
-            total = total + (logits[t][255 - ((keys[e] & 255) as i32)] - m).fast_exp();
+    }
+  } else if count <= 512 {
+    spawn on(Topology::Device) {
+      for t in 0..n across blocks {
+        let mut keys = unsafe { Tensor<i64, [512], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          for s in 0..2 {
+            let j = l + s * 256;
+            if j < count {
+              let bits = logits[t][j].to_bits() as i32;
+              let mut order = bits;
+              if bits < 0 {
+                order = bits ^ 2147483647;
+              }
+              keys[j] = (order as i64) * 4294967296 + ((511 - j) as i64);
+            }
           }
-          let id = 255 - ((keys[l] & 255) as i32);
-          ids[t][l] = id;
-          weights[t][l] = (logits[t][id] - m).fast_exp() / total;
+        }
+        lanes::sort_descending(&mut keys, count);
+        for l in 0..256 across lanes {
+          for s in 0..2 {
+            let j = l + s * 256;
+            if j < k {
+              let m = logits[t][511 - ((keys[0] & 511) as i32)];
+              let mut total : f32 = 0.0;
+              for e in 0..k {
+                total = total + (logits[t][511 - ((keys[e] & 511) as i32)] - m).fast_exp();
+              }
+              let id = 511 - ((keys[j] & 511) as i32);
+              ids[t][j] = id;
+              weights[t][j] = (logits[t][id] - m).fast_exp() / total;
+            }
+          }
+        }
+      }
+    }
+  } else {
+    spawn on(Topology::Device) {
+      for t in 0..n across blocks {
+        let mut keys = unsafe { Tensor<i64, [2048], Memory::SMEM>::uninit() };
+        for l in 0..256 across lanes {
+          for s in 0..8 {
+            let j = l + s * 256;
+            if j < count {
+              let bits = logits[t][j].to_bits() as i32;
+              let mut order = bits;
+              if bits < 0 {
+                order = bits ^ 2147483647;
+              }
+              keys[j] = (order as i64) * 4294967296 + ((2047 - j) as i64);
+            }
+          }
+        }
+        lanes::sort_descending(&mut keys, count);
+        for l in 0..256 across lanes {
+          for s in 0..8 {
+            let j = l + s * 256;
+            if j < k {
+              let m = logits[t][2047 - ((keys[0] & 2047) as i32)];
+              let mut total : f32 = 0.0;
+              for e in 0..k {
+                total = total + (logits[t][2047 - ((keys[e] & 2047) as i32)] - m).fast_exp();
+              }
+              let id = 2047 - ((keys[j] & 2047) as i32);
+              ids[t][j] = id;
+              weights[t][j] = (logits[t][id] - m).fast_exp() / total;
+            }
+          }
         }
       }
     }
